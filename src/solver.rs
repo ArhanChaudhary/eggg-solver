@@ -189,12 +189,19 @@ impl Default for Options {
             reductions: 32,
             order_jobs: true,
             ties: false,
-            pool_budget: 4 << 30,
+            pool_budget: DEFAULT_POOL_BUDGET,
             symmetry: true,
             stop: None,
         }
     }
 }
+
+/// [`Options::pool_budget`] by default: 4 GiB (0.5 GiB on 32-bit targets).
+pub const DEFAULT_POOL_BUDGET: usize = if usize::BITS >= 64 {
+    (4u64 << 30) as usize
+} else {
+    1 << 29
+};
 
 #[derive(Clone, Debug)]
 pub struct Solution {
@@ -375,17 +382,13 @@ pub fn verify(facelets: &Facelets, moves: &[u8]) -> bool {
 /// Run `work(i)` for i in 0..n on `threads` threads, claiming indices in order.
 fn par_jobs(n: usize, threads: usize, stop: &AtomicBool, work: impl Fn(usize) + Sync) {
     let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..threads.min(n).max(1) {
-            s.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    let j = next.fetch_add(1, Ordering::Relaxed);
-                    if j >= n {
-                        break;
-                    }
-                    work(j);
-                }
-            });
+    crate::par::workers(threads.min(n).max(1), || {
+        while !crate::par::raised(stop) {
+            let j = next.fetch_add(1, Ordering::Relaxed);
+            if j >= n {
+                break;
+            }
+            work(j);
         }
     });
 }
@@ -778,8 +781,12 @@ impl<'a> Solver<'a> {
             report(&s);
             return Some(s);
         }
-        let threads = self.opts.threads.max(1);
-        let done = AtomicBool::new(false);
+        // (One thread where threads cannot be started.)
+        let threads = if crate::par::spawns() {
+            self.opts.threads.max(1)
+        } else {
+            1
+        };
         let root = P1State::from_cube(cube);
         let mut d0 = [0u8; 4];
         let pairs: Vec<usize> = if self.t.p1.pat.is_some() {
@@ -839,40 +846,38 @@ impl<'a> Solver<'a> {
             sym: sym.clone(),
         };
         run.level.jobs = run.level_jobs(len0);
-        std::thread::scope(|scope| {
-            // Watchdog that raises the stop flag at the deadline, or when the external stop
-            // (`Options::stop`) is raised.
-            let (stop_ref, done_ref, have_ref) = (&stop, &done, &have);
-            scope.spawn(move || {
-                while !done_ref.load(Ordering::Relaxed) {
-                    // The limit is soft until there is a solution.
-                    let now = Instant::now();
-                    if (now >= deadline && have_ref.load(Ordering::Relaxed))
-                        || hard.is_some_and(|h| now >= start + h)
-                        || external.is_some_and(|e| e.load(Ordering::Relaxed))
-                    {
-                        stop_ref.store(true, Ordering::Relaxed);
-                        break;
+        // Watchdog that raises the stop flag at the deadline, or when the external stop
+        // (`Options::stop`) is raised (a thread of its own; polled by the searches without
+        // threads).
+        crate::par::with_watchdog(
+            || {
+                // The limit is soft until there is a solution.
+                let now = Instant::now();
+                let up = (now >= deadline && have.load(Ordering::Relaxed))
+                    || hard.is_some_and(|h| now >= start + h)
+                    || external.is_some_and(|e| e.load(Ordering::Relaxed));
+                if up {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                up
+            },
+            || {
+                run.rounds(self.opts.endpoints, self.opts.reductions);
+                if std::env::var_os("EGGG_DEBUG").is_some() {
+                    let mut h1 = std::collections::BTreeMap::new();
+                    for c in &run.cands {
+                        *h1.entry((c.moves1.len(), c.moves1.len() + c.h2 as usize))
+                            .or_insert(0usize) += 1;
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                    let mut h12 = std::collections::BTreeMap::new();
+                    for r in &run.reds {
+                        *h12.entry(r.moves12.len()).or_insert(0usize) += 1;
+                    }
+                    eprintln!("candidates by (L1, L1+h2): {h1:?}");
+                    eprintln!("reductions by L12: {h12:?}");
                 }
-            });
-            run.rounds(self.opts.endpoints, self.opts.reductions);
-            if std::env::var_os("EGGG_DEBUG").is_some() {
-                let mut h1 = std::collections::BTreeMap::new();
-                for c in &run.cands {
-                    *h1.entry((c.moves1.len(), c.moves1.len() + c.h2 as usize))
-                        .or_insert(0usize) += 1;
-                }
-                let mut h12 = std::collections::BTreeMap::new();
-                for r in &run.reds {
-                    *h12.entry(r.moves12.len()).or_insert(0usize) += 1;
-                }
-                eprintln!("candidates by (L1, L1+h2): {h1:?}");
-                eprintln!("reductions by L12: {h12:?}");
-            }
-            done.store(true, Ordering::Relaxed);
-        });
+            },
+        );
         self.stats = run.stats;
         run.best
     }
@@ -880,7 +885,7 @@ impl<'a> Solver<'a> {
 
 impl<'a, 'r> Run<'a, 'r> {
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        crate::par::raised(self.stop)
     }
 
     fn best_len(&self) -> usize {
@@ -1281,79 +1286,75 @@ impl<'a, 'r> Run<'a, 'r> {
             let (p2, cube) = (&self.t.p2, &self.cube);
             // Wall time making candidates, summed over the threads.
             let cand_nanos = AtomicU64::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut local = vec![];
-                        let mut n = 0;
-                        // Each job's endpoints become candidates as they are found, a buffer
-                        // of `EP_BUFFER` at a time (the buffer's move vectors are reused):
-                        // a round's phase 1 can find hundreds of millions of endpoints in
-                        // long runs, nearly all hopeless, and holding them until the end of
-                        // the round took gigabytes.
-                        let mut buf: Vec<(Vec<u8>, u8)> = vec![];
-                        let mut cand_ns = 0u64;
-                        loop {
-                            if stop.load(Ordering::Relaxed) || close.is_raised() {
-                                break;
-                            }
-                            let j = claimed.fetch_add(1, Ordering::Relaxed);
-                            if j >= jobs.len() {
-                                if (idle.fetch_add(1, Ordering::Relaxed) + 1) * 4 >= threads {
-                                    close.raise();
-                                }
-                                break;
-                            }
-                            let (pair, ref prefix) = jobs[j];
-                            let pair = pair as usize;
-                            let (st, d) = root.after_pair(prefix, d0[pair], t, pair);
-                            let mut made = vec![];
-                            let (mut used, mut k) = (0usize, 0usize);
-                            let mut flush = |buf: &[(Vec<u8>, u8)], made: &mut Vec<Candidate>| {
-                                let tc = Instant::now();
-                                make_candidates(p2, cube, buf, limit, made);
-                                cand_ns += tc.elapsed().as_nanos() as u64;
-                            };
-                            let mut spill = vec![];
-                            let mut srch = Search1::new(t, |p: &[u8], f| {
-                                k += f.count_ones() as usize;
-                                if used == buf.len() {
-                                    buf.push((vec![], 0));
-                                }
-                                let e = &mut buf[used];
-                                e.0.clear();
-                                e.0.extend_from_slice(p);
-                                e.1 = f;
-                                used += 1;
-                                if used == EP_BUFFER {
-                                    flush(&buf[..used], &mut made);
-                                    used = 0;
-                                }
-                                true
-                            });
-                            srch.abort = Some(stop);
-                            srch.pair = pair;
-                            srch.path.extend_from_slice(prefix);
-                            let last = prefix.last().map(|&m| m as usize).unwrap_or(N_MOVES);
-                            let left = len - prefix.len() as u8;
-                            p1_run(&mut srch, &st, d, left, last, 2, &close, &mut spill);
-                            let job_nodes = srch.nodes;
-                            drop(srch);
-                            flush(&buf[..used], &mut made);
-                            n += job_nodes;
-                            let kept = made.len();
-                            if found.fetch_add(k, Ordering::Relaxed) + k >= need
-                                || kept_new.fetch_add(kept, Ordering::Relaxed) + kept >= room
-                            {
-                                close.raise();
-                            }
-                            local.push((j, made, spill, job_nodes, k));
+            crate::par::workers(threads, || {
+                let mut local = vec![];
+                let mut n = 0;
+                // Each job's endpoints become candidates as they are found, a buffer
+                // of `EP_BUFFER` at a time (the buffer's move vectors are reused):
+                // a round's phase 1 can find hundreds of millions of endpoints in
+                // long runs, nearly all hopeless, and holding them until the end of
+                // the round took gigabytes.
+                let mut buf: Vec<(Vec<u8>, u8)> = vec![];
+                let mut cand_ns = 0u64;
+                loop {
+                    if crate::par::raised(stop) || close.is_raised() {
+                        break;
+                    }
+                    let j = claimed.fetch_add(1, Ordering::Relaxed);
+                    if j >= jobs.len() {
+                        if (idle.fetch_add(1, Ordering::Relaxed) + 1) * 4 >= threads {
+                            close.raise();
                         }
-                        nodes.fetch_add(n, Ordering::Relaxed);
-                        cand_nanos.fetch_add(cand_ns, Ordering::Relaxed);
-                        out.lock().unwrap().extend(local);
+                        break;
+                    }
+                    let (pair, ref prefix) = jobs[j];
+                    let pair = pair as usize;
+                    let (st, d) = root.after_pair(prefix, d0[pair], t, pair);
+                    let mut made = vec![];
+                    let (mut used, mut k) = (0usize, 0usize);
+                    let mut flush = |buf: &[(Vec<u8>, u8)], made: &mut Vec<Candidate>| {
+                        let tc = Instant::now();
+                        make_candidates(p2, cube, buf, limit, made);
+                        cand_ns += tc.elapsed().as_nanos() as u64;
+                    };
+                    let mut spill = vec![];
+                    let mut srch = Search1::new(t, |p: &[u8], f| {
+                        k += f.count_ones() as usize;
+                        if used == buf.len() {
+                            buf.push((vec![], 0));
+                        }
+                        let e = &mut buf[used];
+                        e.0.clear();
+                        e.0.extend_from_slice(p);
+                        e.1 = f;
+                        used += 1;
+                        if used == EP_BUFFER {
+                            flush(&buf[..used], &mut made);
+                            used = 0;
+                        }
+                        true
                     });
+                    srch.abort = Some(stop);
+                    srch.pair = pair;
+                    srch.path.extend_from_slice(prefix);
+                    let last = prefix.last().map(|&m| m as usize).unwrap_or(N_MOVES);
+                    let left = len - prefix.len() as u8;
+                    p1_run(&mut srch, &st, d, left, last, 2, &close, &mut spill);
+                    let job_nodes = srch.nodes;
+                    drop(srch);
+                    flush(&buf[..used], &mut made);
+                    n += job_nodes;
+                    let kept = made.len();
+                    if found.fetch_add(k, Ordering::Relaxed) + k >= need
+                        || kept_new.fetch_add(kept, Ordering::Relaxed) + kept >= room
+                    {
+                        close.raise();
+                    }
+                    local.push((j, made, spill, job_nodes, k));
                 }
+                nodes.fetch_add(n, Ordering::Relaxed);
+                cand_nanos.fetch_add(cand_ns, Ordering::Relaxed);
+                out.lock().unwrap().extend(local);
             });
             self.stats.nodes1 += nodes.load(Ordering::Relaxed);
             self.lvl_nodes += nodes.load(Ordering::Relaxed);
@@ -1664,55 +1665,49 @@ impl<'a, 'r> Run<'a, 'r> {
             }
             out.lock().unwrap().push(((k, i), local));
         };
-        std::thread::scope(|s| {
-            for _ in 0..self.threads.min(todo.len()).max(1) {
-                s.spawn(|| {
-                    while !stop.load(Ordering::Relaxed) {
-                        // Tasks of started searches first.
-                        let job = pending.lock().unwrap().pop_front();
-                        if let Some((k, i, task)) = job {
-                            if !past_cut() {
-                                run(k, i, Some(&task));
-                            }
-                            continue;
-                        }
-                        splitting.fetch_add(1, Ordering::SeqCst);
-                        let k = next.fetch_add(1, Ordering::Relaxed);
-                        if k >= todo.len() {
-                            splitting.fetch_sub(1, Ordering::SeqCst);
-                            if splitting.load(Ordering::SeqCst) == 0
-                                && pending.lock().unwrap().is_empty()
-                            {
-                                break;
-                            }
-                            std::thread::yield_now();
-                            continue;
-                        }
-                        if made.load(Ordering::Relaxed) >= need || past_cut() {
-                            splitting.fetch_sub(1, Ordering::SeqCst);
-                            continue;
-                        }
-                        started.fetch_add(1, Ordering::Relaxed);
-                        let c = &cands[todo[k]];
-                        let l2 = (t12 - c.moves1.len()) as u8;
-                        let slack = l2.saturating_sub(c.h2);
-                        if slack < split {
-                            splitting.fetch_sub(1, Ordering::SeqCst);
-                            run(k, 0, None);
-                            continue;
-                        }
-                        let (_, last1, first) = phase2_root(c);
-                        let depth = if slack > split { 2 } else { 1 };
-                        let tasks = Search2::new(&t.p2)
-                            .tasks(c.centre, &c.tau, c.dt, c.df, l2, last1, first, depth);
-                        parts[k].store(tasks.len(), Ordering::Relaxed);
-                        pending
-                            .lock()
-                            .unwrap()
-                            .extend(tasks.into_iter().enumerate().map(|(i, x)| (k, i, x)));
-                        splitting.fetch_sub(1, Ordering::SeqCst);
+        crate::par::workers(self.threads.min(todo.len()).max(1), || {
+            while !crate::par::raised(stop) {
+                // Tasks of started searches first.
+                let job = pending.lock().unwrap().pop_front();
+                if let Some((k, i, task)) = job {
+                    if !past_cut() {
+                        run(k, i, Some(&task));
                     }
-                });
+                    continue;
+                }
+                splitting.fetch_add(1, Ordering::SeqCst);
+                let k = next.fetch_add(1, Ordering::Relaxed);
+                if k >= todo.len() {
+                    splitting.fetch_sub(1, Ordering::SeqCst);
+                    if splitting.load(Ordering::SeqCst) == 0 && pending.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    std::thread::yield_now();
+                    continue;
+                }
+                if made.load(Ordering::Relaxed) >= need || past_cut() {
+                    splitting.fetch_sub(1, Ordering::SeqCst);
+                    continue;
+                }
+                started.fetch_add(1, Ordering::Relaxed);
+                let c = &cands[todo[k]];
+                let l2 = (t12 - c.moves1.len()) as u8;
+                let slack = l2.saturating_sub(c.h2);
+                if slack < split {
+                    splitting.fetch_sub(1, Ordering::SeqCst);
+                    run(k, 0, None);
+                    continue;
+                }
+                let (_, last1, first) = phase2_root(c);
+                let depth = if slack > split { 2 } else { 1 };
+                let tasks = Search2::new(&t.p2)
+                    .tasks(c.centre, &c.tau, c.dt, c.df, l2, last1, first, depth);
+                parts[k].store(tasks.len(), Ordering::Relaxed);
+                pending
+                    .lock()
+                    .unwrap()
+                    .extend(tasks.into_iter().enumerate().map(|(i, x)| (k, i, x)));
+                splitting.fetch_sub(1, Ordering::SeqCst);
             }
         });
         let mut n_fin = 0usize;
@@ -2222,17 +2217,18 @@ pub fn load_tables_with(
 ) -> Tables {
     let t0 = Instant::now();
     // The phase-2 and phase-3 tables load in their own threads meanwhile (loads overlap;
-    // missing tables are still generated one at a time: see `LoadGroup`).
+    // missing tables are still generated one at a time: see `LoadGroup`; without threads,
+    // they load first).
     let p2 = {
         let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
+        crate::par::spawn(move || {
             let _g = crate::table::LoadGroup::enter();
             load_p2(&dir, joint, threads, verbose)
         })
     };
     let p3 = {
         let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
+        crate::par::spawn(move || {
             let _g = crate::table::LoadGroup::enter();
             P3Tables::load_or_build(&dir, h48_k, threads, verbose)
         })
@@ -2241,7 +2237,7 @@ pub fn load_tables_with(
     let wing_k = p1_extra.wing_k;
     let wk = p1_extra.mask.map(|_| {
         let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
+        crate::par::spawn(move || {
             let _g = crate::table::LoadGroup::enter();
             wing_paths(&dir, wing_k, verbose)
         })
@@ -2267,20 +2263,20 @@ pub fn load_tables_with(
     let p2 = p2.join().expect("loading the phase-2 tables");
     let p3 = p3.join().expect("loading the phase-3 tables");
     // Huge pages for the big tables, in parallel.
-    std::thread::scope(|s| {
-        s.spawn(|| p1.table.data.collapse());
-        if let Some(pt) = &p1.pat {
-            s.spawn(|| pt.table.data.collapse());
-        }
-        if let Some(m) = &p1.mask {
-            s.spawn(|| m.collapse());
-        }
-        s.spawn(|| p2.tau_table.data.collapse());
-        if let Some(j) = &p2.joint {
-            s.spawn(|| j.table.collapse());
-        }
-        s.spawn(|| p3.h48.data.collapse());
-    });
+    let mut jobs: Vec<Box<dyn FnOnce() + Send + '_>> = vec![];
+    jobs.push(Box::new(|| p1.table.data.collapse()));
+    if let Some(pt) = &p1.pat {
+        jobs.push(Box::new(|| pt.table.data.collapse()));
+    }
+    if let Some(m) = &p1.mask {
+        jobs.push(Box::new(|| m.collapse()));
+    }
+    jobs.push(Box::new(|| p2.tau_table.data.collapse()));
+    if let Some(j) = &p2.joint {
+        jobs.push(Box::new(|| j.table.collapse()));
+    }
+    jobs.push(Box::new(|| p3.h48.data.collapse()));
+    crate::par::join_all(jobs);
     if verbose {
         eprintln!("tables ready in {:.1} s", t0.elapsed().as_secs_f64());
     }
@@ -3784,91 +3780,153 @@ mod coverage {
         let cubes: Vec<Cube> = (0..npos).map(|_| Cube::random(&mut rng)).collect();
         let next = AtomicUsize::new(0);
         let out = Mutex::new(());
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= cubes.len() {
-                            break;
-                        }
-                        let cube = &cubes[i];
-                        let root = P1State::from_cube(cube);
-                        let d0 = t.p1.distance(&root);
-                        let mut eps_n = vec![0u64; x1 + 1];
-                        let mut cands = vec![];
-                        for len in d0.max(1) as usize..=x1 {
-                            let mut buf: Vec<(Vec<u8>, u8)> = vec![];
-                            let mut n = 0u64;
-                            let mut srch = Search1::new(&t.p1, |p: &[u8], f| {
-                                n += f.count_ones() as u64;
-                                buf.push((p.to_vec(), f));
-                                if buf.len() == 4096 {
-                                    make_candidates(&t.p2, cube, &buf, x12, &mut cands);
-                                    buf.clear();
-                                }
-                                true
-                            });
-                            srch.dfs(&root, d0, len as u8, N_MOVES);
-                            drop(srch);
+        crate::par::workers(threads, || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= cubes.len() {
+                    break;
+                }
+                let cube = &cubes[i];
+                let root = P1State::from_cube(cube);
+                let d0 = t.p1.distance(&root);
+                let mut eps_n = vec![0u64; x1 + 1];
+                let mut cands = vec![];
+                for len in d0.max(1) as usize..=x1 {
+                    let mut buf: Vec<(Vec<u8>, u8)> = vec![];
+                    let mut n = 0u64;
+                    let mut srch = Search1::new(&t.p1, |p: &[u8], f| {
+                        n += f.count_ones() as u64;
+                        buf.push((p.to_vec(), f));
+                        if buf.len() == 4096 {
                             make_candidates(&t.p2, cube, &buf, x12, &mut cands);
-                            eps_n[len] = n;
+                            buf.clear();
                         }
-                        // (L12, L1) -> solutions
-                        let mut sols: std::collections::BTreeMap<(usize, usize), u64> =
-                            Default::default();
-                        // L12 -> (candidates with a solution, most solutions of one)
-                        let mut top: std::collections::BTreeMap<usize, (u64, u64)> =
-                            Default::default();
-                        for c in &cands {
-                            let l1 = c.moves1.len();
-                            let (_, last1, first) = phase2_root(c);
-                            for l2 in c.h2 as usize..=x12 - l1 {
-                                let mut k = 0u64;
-                                let mut srch = Search2::new(&t.p2);
-                                srch.dfs_joint(
-                                    c.centre,
-                                    &c.tau,
-                                    c.dt,
-                                    c.df,
-                                    l2 as u8,
-                                    last1,
-                                    first,
-                                    &mut |_| {
-                                        k += 1;
-                                        true
-                                    },
-                                );
-                                if k > 0 {
-                                    *sols.entry((l1 + l2, l1)).or_default() += k;
-                                    let e = top.entry(l1 + l2).or_insert((0u64, 0u64));
-                                    e.0 += 1;
-                                    e.1 = e.1.max(k);
-                                }
-                            }
-                        }
-                        let _g = out.lock().unwrap();
-                        let e: Vec<String> = (1..=x1)
-                            .filter(|&l| eps_n[l] > 0)
-                            .map(|l| format!("{l}:{}", eps_n[l]))
-                            .collect();
-                        let so: Vec<String> = sols
-                            .iter()
-                            .map(|((x, l), n)| format!("{x}:{l}:{n}"))
-                            .collect();
-                        let tp: Vec<String> = top
-                            .iter()
-                            .map(|(x, (n, m))| format!("{x}:{n}:{m}"))
-                            .collect();
-                        println!(
-                            "POS {i} d0 {d0} eps {} sols {} top {}",
-                            e.join(","),
-                            so.join(","),
-                            tp.join(",")
+                        true
+                    });
+                    srch.dfs(&root, d0, len as u8, N_MOVES);
+                    drop(srch);
+                    make_candidates(&t.p2, cube, &buf, x12, &mut cands);
+                    eps_n[len] = n;
+                }
+                // (L12, L1) -> solutions
+                let mut sols: std::collections::BTreeMap<(usize, usize), u64> = Default::default();
+                // L12 -> (candidates with a solution, most solutions of one)
+                let mut top: std::collections::BTreeMap<usize, (u64, u64)> = Default::default();
+                for c in &cands {
+                    let l1 = c.moves1.len();
+                    let (_, last1, first) = phase2_root(c);
+                    for l2 in c.h2 as usize..=x12 - l1 {
+                        let mut k = 0u64;
+                        let mut srch = Search2::new(&t.p2);
+                        srch.dfs_joint(
+                            c.centre,
+                            &c.tau,
+                            c.dt,
+                            c.df,
+                            l2 as u8,
+                            last1,
+                            first,
+                            &mut |_| {
+                                k += 1;
+                                true
+                            },
                         );
+                        if k > 0 {
+                            *sols.entry((l1 + l2, l1)).or_default() += k;
+                            let e = top.entry(l1 + l2).or_insert((0u64, 0u64));
+                            e.0 += 1;
+                            e.1 = e.1.max(k);
+                        }
                     }
-                });
+                }
+                let _g = out.lock().unwrap();
+                let e: Vec<String> = (1..=x1)
+                    .filter(|&l| eps_n[l] > 0)
+                    .map(|l| format!("{l}:{}", eps_n[l]))
+                    .collect();
+                let so: Vec<String> = sols
+                    .iter()
+                    .map(|((x, l), n)| format!("{x}:{l}:{n}"))
+                    .collect();
+                let tp: Vec<String> = top
+                    .iter()
+                    .map(|(x, (n, m))| format!("{x}:{n}:{m}"))
+                    .collect();
+                println!(
+                    "POS {i} d0 {d0} eps {} sols {} top {}",
+                    e.join(","),
+                    so.join(","),
+                    tp.join(",")
+                );
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod one_thread_tests {
+    use super::*;
+    use rand::{Rng, SeedableRng};
+
+    /// Without threads (simulated with `force_inline`, as on wasm32-wasip1): the tables load
+    /// on this thread, solves run on it, and the watchdog, polled by the searches, ends them
+    /// at the time limit, at the hard limit and on an external stop.
+    #[test]
+    fn solves_and_stops_without_threads() {
+        crate::par::force_inline(true);
+        let dir = std::env::var_os("EGGG_TABLES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "tables".into());
+        let t = load_tables(&dir, 3, 8, false);
+        let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(11);
+        let run = |cube: &Cube, opts: Options| {
+            let t0 = Instant::now();
+            let sol = Solver::new(&t, opts).solve(cube, &mut |_| {});
+            if let Some(s) = &sol {
+                assert!(verify(&cube.to_facelets(), &s.moves));
+            }
+            (sol, t0.elapsed().as_secs_f64())
+        };
+        // Short scrambles: a solution, and the solve ends at the time limit (or at the first
+        // solution, if that comes later: the limit is soft until then).
+        for _ in 0..3 {
+            let cube = (0..12).fold(Cube::SOLVED, |c, _| {
+                c.apply_perm(&MOVE_PERMS[rng.gen_range(0..N_MOVES)])
+            });
+            let opts = Options {
+                time_limit: Duration::from_millis(400),
+                threads: 4,
+                ..Default::default()
+            };
+            let (sol, secs) = run(&cube, opts);
+            let sol = sol.expect("no solution");
+            assert!(sol.len() <= 12);
+            let end = sol.elapsed.as_secs_f64().max(0.4);
+            assert!(secs >= 0.4 && secs < end + 0.25, "{secs} s");
+        }
+        // The hard limit (random positions; with or without a solution).
+        let cube = Cube::random(&mut rng);
+        let opts = Options {
+            time_limit: Duration::from_secs(100),
+            hard_limit: Some(Duration::from_millis(300)),
+            ..Default::default()
+        };
+        let (_, secs) = run(&cube, opts);
+        assert!((0.3..0.55).contains(&secs), "{secs} s");
+        // An external stop, raised by another thread.
+        let stop = Arc::new(AtomicBool::new(false));
+        let opts = Options {
+            time_limit: Duration::from_secs(100),
+            stop: Some(stop.clone()),
+            ..Default::default()
+        };
+        let raiser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, Ordering::Relaxed);
+        });
+        let (_, secs) = run(&Cube::random(&mut rng), opts);
+        raiser.join().unwrap();
+        assert!((0.3..0.55).contains(&secs), "{secs} s");
+        crate::par::force_inline(false);
     }
 }

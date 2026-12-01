@@ -32,7 +32,8 @@ pub const N_X: usize = 35;
 pub const N_Q: usize = crate::phase1::N_SPLIT;
 const N_XQ: usize = N_X * N_Q;
 pub const N_RED: usize = crate::phase1::N_CLASSES_A * N_XQ;
-pub const N_BIG: usize = 735_471 * N_XQ;
+/// (`usize::MAX` on 32-bit targets: see [`crate::table::len_of`].)
+pub const N_BIG: usize = crate::table::len_of(735_471 * N_XQ as u64);
 
 pub struct PatTable {
     pub table: Mod3Table,
@@ -269,45 +270,41 @@ impl PatTable {
             let new = AtomicUsize::new(0);
             let chunk = 1 << 14;
             let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut local = 0;
-                        loop {
-                            let start = next.fetch_add(chunk, Ordering::Relaxed);
-                            if start >= n {
-                                break;
+            crate::par::workers(threads, || {
+                let mut local = 0;
+                loop {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    for i in start..(start + chunk).min(n) {
+                        let v = get(i);
+                        if forward {
+                            if v != code {
+                                continue;
                             }
-                            for i in start..(start + chunk).min(n) {
-                                let v = get(i);
-                                if forward {
-                                    if v != code {
-                                        continue;
+                            let g = pt_ref.red_state(st, i);
+                            for idx in &centre_idx {
+                                let j = pt_ref.canonical(st, &g.gather(idx)) as usize;
+                                if get(j) == 3 && set(j, next_code) {
+                                    local += 1;
+                                }
+                            }
+                        } else if v == 3 {
+                            let g = pt_ref.red_state(st, i);
+                            for idx in &centre_idx {
+                                let j = pt_ref.canonical(st, &g.gather(idx)) as usize;
+                                if get(j) == code {
+                                    if set(i, next_code) {
+                                        local += 1;
                                     }
-                                    let g = pt_ref.red_state(st, i);
-                                    for idx in &centre_idx {
-                                        let j = pt_ref.canonical(st, &g.gather(idx)) as usize;
-                                        if get(j) == 3 && set(j, next_code) {
-                                            local += 1;
-                                        }
-                                    }
-                                } else if v == 3 {
-                                    let g = pt_ref.red_state(st, i);
-                                    for idx in &centre_idx {
-                                        let j = pt_ref.canonical(st, &g.gather(idx)) as usize;
-                                        if get(j) == code {
-                                            if set(i, next_code) {
-                                                local += 1;
-                                            }
-                                            break;
-                                        }
-                                    }
+                                    break;
                                 }
                             }
                         }
-                        new.fetch_add(local, Ordering::Relaxed);
-                    });
+                    }
                 }
+                new.fetch_add(local, Ordering::Relaxed);
             });
             frontier = new.load(Ordering::Relaxed);
             count += frontier;

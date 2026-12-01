@@ -919,20 +919,16 @@ impl Joint {
         let par = |chunk: usize, f: &(dyn Fn(std::ops::Range<usize>) -> usize + Sync)| {
             let next = AtomicUsize::new(0);
             let total = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.max(1) {
-                    s.spawn(|| {
-                        let mut local = 0;
-                        loop {
-                            let start = next.fetch_add(chunk, Ordering::Relaxed);
-                            if start >= words {
-                                break;
-                            }
-                            local += f(start..(start + chunk).min(words));
-                        }
-                        total.fetch_add(local, Ordering::Relaxed);
-                    });
+            crate::par::workers(threads.max(1), || {
+                let mut local = 0;
+                loop {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= words {
+                        break;
+                    }
+                    local += f(start..(start + chunk).min(words));
                 }
+                total.fetch_add(local, Ordering::Relaxed);
             });
             total.into_inner()
         };
@@ -1073,53 +1069,49 @@ impl Joint {
             let new = AtomicUsize::new(0);
             let chunk = 1 << 14;
             let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut local = 0;
-                        loop {
-                            let start = next.fetch_add(chunk, Ordering::Relaxed);
-                            if start >= n {
-                                break;
+            crate::par::workers(threads, || {
+                let mut local = 0;
+                loop {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n {
+                        break;
+                    }
+                    for i in start..(start + chunk).min(n) {
+                        let v = get(i);
+                        if forward {
+                            if v != code {
+                                continue;
                             }
-                            for i in start..(start + chunk).min(n) {
-                                let v = get(i);
-                                if forward {
-                                    if v != code {
-                                        continue;
+                            let (ud, tau, pll) = self.state(i);
+                            for k in 0..17 {
+                                let j = self.canonical(
+                                    self.ud_move[ud as usize][k] as u32,
+                                    &p2.tau_move(&tau, k),
+                                    pll ^ (WIDE >> k & 1),
+                                );
+                                if get(j) == 3 && set(j, next_code) {
+                                    local += 1;
+                                }
+                            }
+                        } else if v == 3 {
+                            let (ud, tau, pll) = self.state(i);
+                            for k in 0..17 {
+                                let j = self.canonical(
+                                    self.ud_move[ud as usize][k] as u32,
+                                    &p2.tau_move(&tau, k),
+                                    pll ^ (WIDE >> k & 1),
+                                );
+                                if get(j) == code {
+                                    if set(i, next_code) {
+                                        local += 1;
                                     }
-                                    let (ud, tau, pll) = self.state(i);
-                                    for k in 0..17 {
-                                        let j = self.canonical(
-                                            self.ud_move[ud as usize][k] as u32,
-                                            &p2.tau_move(&tau, k),
-                                            pll ^ (WIDE >> k & 1),
-                                        );
-                                        if get(j) == 3 && set(j, next_code) {
-                                            local += 1;
-                                        }
-                                    }
-                                } else if v == 3 {
-                                    let (ud, tau, pll) = self.state(i);
-                                    for k in 0..17 {
-                                        let j = self.canonical(
-                                            self.ud_move[ud as usize][k] as u32,
-                                            &p2.tau_move(&tau, k),
-                                            pll ^ (WIDE >> k & 1),
-                                        );
-                                        if get(j) == code {
-                                            if set(i, next_code) {
-                                                local += 1;
-                                            }
-                                            break;
-                                        }
-                                    }
+                                    break;
                                 }
                             }
                         }
-                        new.fetch_add(local, Ordering::Relaxed);
-                    });
+                    }
                 }
+                new.fetch_add(local, Ordering::Relaxed);
             });
             frontier = new.load(Ordering::Relaxed);
             count += frontier;

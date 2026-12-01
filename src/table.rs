@@ -5,8 +5,20 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-/// A zeroed, 2 MiB-aligned buffer of `T` (plain-old-data) backed by transparent huge pages
-/// where the kernel allows it.
+/// `n` as a `usize`, or `usize::MAX` if it does not fit: the sizes of the large tables on
+/// 32-bit targets, which cannot hold them ([`HugeBuf::zeroed`] panics on such a size; the
+/// command line refuses them first).
+pub const fn len_of(n: u64) -> usize {
+    if n > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        n as usize
+    }
+}
+
+/// A zeroed buffer of `T` (plain-old-data). On Unix it is an anonymous mapping (2 MiB-aligned,
+/// backed by transparent huge pages where the kernel allows it, untouched pages taking no
+/// memory); elsewhere (e.g. WASI) an allocation from the global allocator.
 pub struct HugeBuf<T: Copy> {
     ptr: *mut T,
     len: usize,
@@ -16,27 +28,28 @@ pub struct HugeBuf<T: Copy> {
 unsafe impl<T: Copy + Send> Send for HugeBuf<T> {}
 unsafe impl<T: Copy + Sync> Sync for HugeBuf<T> {}
 
+/// The size in bytes of `len` elements of `T`, rounded up to the mapping granularity (at
+/// least one unit). Panics if it does not fit in the address space (32-bit targets).
+fn buf_bytes<T>(len: usize) -> usize {
+    len.checked_mul(std::mem::size_of::<T>())
+        .and_then(|b| b.max(1).checked_next_multiple_of(mem::GRAIN))
+        .unwrap_or_else(|| {
+            panic!(
+                "a table of {len} x {} bytes does not fit in this target's address space",
+                std::mem::size_of::<T>()
+            )
+        })
+}
+
 impl<T: Copy> HugeBuf<T> {
     pub fn zeroed(len: usize) -> HugeBuf<T> {
-        let bytes = (len * std::mem::size_of::<T>())
-            .max(1)
-            .next_multiple_of(1 << 21);
-        unsafe {
-            let p = libc::mmap(
-                std::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            );
-            assert!(p != libc::MAP_FAILED, "mmap of {bytes} bytes failed");
-            advise_huge(p, bytes);
-            HugeBuf {
-                ptr: p as *mut T,
-                len,
-                bytes,
-            }
+        assert!(std::mem::align_of::<T>() <= mem::ALIGN);
+        let bytes = buf_bytes::<T>(len);
+        HugeBuf {
+            // SAFETY: `bytes` is a non-zero multiple of the granularity.
+            ptr: unsafe { mem::map(bytes) } as *mut T,
+            len,
+            bytes,
         }
     }
 
@@ -54,55 +67,33 @@ impl<T: Copy> HugeBuf<T> {
         self.ptr
     }
 
-    /// Grow the buffer to `len` elements (the new ones zeroed). The mapping grows by half at
-    /// least, and moves if it must without copying (Linux mremap; elsewhere a new mapping
-    /// and a copy); its untouched part takes no memory.
+    /// Grow the buffer to `len` elements (the new ones zeroed). The buffer grows by half at
+    /// least, and moves if it must (Linux: mremap, without copying, its untouched part taking
+    /// no memory; elsewhere: a new buffer and a copy).
     pub fn grow(&mut self, len: usize) {
         assert!(len >= self.len);
-        let need = (len * std::mem::size_of::<T>()).next_multiple_of(1 << 21);
+        let need = buf_bytes::<T>(len);
         if need > self.bytes {
-            let bytes = need.max((self.bytes + self.bytes / 2).next_multiple_of(1 << 21));
-            #[cfg(target_os = "linux")]
-            unsafe {
-                let p = libc::mremap(
-                    self.ptr as *mut libc::c_void,
-                    self.bytes,
-                    bytes,
-                    libc::MREMAP_MAYMOVE,
-                );
-                assert!(p != libc::MAP_FAILED, "mremap to {bytes} bytes failed");
-                advise_huge(p, bytes);
-                self.ptr = p as *mut T;
-                self.bytes = bytes;
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let mut new = HugeBuf::<u8>::zeroed(bytes);
-                new.as_bytes_mut()[..self.byte_len()].copy_from_slice(self.as_bytes());
-                unsafe {
-                    libc::munmap(self.ptr as *mut libc::c_void, self.bytes);
-                }
-                self.ptr = new.ptr as *mut T;
-                self.bytes = new.bytes;
-                std::mem::forget(new);
-            }
+            let bytes = need.max(
+                (self.bytes + self.bytes / 2)
+                    .checked_next_multiple_of(mem::GRAIN)
+                    .unwrap_or(need),
+            );
+            // SAFETY: `ptr` holds `self.bytes` bytes from `map`; `bytes` is larger.
+            self.ptr = unsafe { mem::grow(self.ptr as *mut u8, self.bytes, bytes, self.byte_len()) }
+                as *mut T;
+            self.bytes = bytes;
         }
         self.len = len;
     }
 
-    /// Shrink the buffer to `len` elements, unmapping what is left beyond them.
+    /// Shrink the buffer to `len` elements, releasing what is left beyond them.
     pub fn truncate(&mut self, len: usize) {
         assert!(len <= self.len);
-        let bytes = (len * std::mem::size_of::<T>())
-            .max(1)
-            .next_multiple_of(1 << 21);
+        let bytes = buf_bytes::<T>(len);
         if bytes < self.bytes {
-            unsafe {
-                libc::munmap(
-                    (self.ptr as *mut u8).add(bytes) as *mut libc::c_void,
-                    self.bytes - bytes,
-                );
-            }
+            // SAFETY: `ptr` holds `self.bytes` bytes from `map`; `bytes` is smaller.
+            self.ptr = unsafe { mem::shrink(self.ptr as *mut u8, self.bytes, bytes) } as *mut T;
             self.bytes = bytes;
         }
         self.len = len;
@@ -139,21 +130,128 @@ impl<T: Copy> HugeBuf<T> {
     }
 }
 
-/// Ask for transparent huge pages for a fresh mapping (Linux only; a hint elsewhere ignored).
-unsafe fn advise_huge(p: *mut libc::c_void, bytes: usize) {
-    #[cfg(target_os = "linux")]
-    unsafe {
-        libc::madvise(p, bytes, libc::MADV_HUGEPAGE);
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = (p, bytes);
-}
-
 impl<T: Copy> Drop for HugeBuf<T> {
     fn drop(&mut self) {
+        // SAFETY: `ptr` holds `self.bytes` bytes from `map`.
+        unsafe { mem::unmap(self.ptr as *mut u8, self.bytes) }
+    }
+}
+
+/// The memory behind [`HugeBuf`]: anonymous mappings on Unix.
+#[cfg(unix)]
+mod mem {
+    /// Sizes are multiples of this (the huge-page size).
+    pub const GRAIN: usize = 1 << 21;
+    /// Alignment of the buffers.
+    pub const ALIGN: usize = 1 << 12;
+
+    /// `bytes` zeroed bytes.
+    pub unsafe fn map(bytes: usize) -> *mut u8 {
         unsafe {
-            libc::munmap(self.ptr as *mut libc::c_void, self.bytes);
+            let p = libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            );
+            assert!(p != libc::MAP_FAILED, "mmap of {bytes} bytes failed");
+            advise_huge(p, bytes);
+            p as *mut u8
         }
+    }
+
+    /// Grow a mapping from `old` to `new` bytes (the new ones zeroed; the first `used` are
+    /// kept, the others are zero); it may move.
+    pub unsafe fn grow(p: *mut u8, old: usize, new: usize, used: usize) -> *mut u8 {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = used;
+            let p = libc::mremap(p as *mut libc::c_void, old, new, libc::MREMAP_MAYMOVE);
+            assert!(p != libc::MAP_FAILED, "mremap to {new} bytes failed");
+            advise_huge(p, new);
+            p as *mut u8
+        }
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            let q = map(new);
+            std::ptr::copy_nonoverlapping(p, q, used);
+            unmap(p, old);
+            q
+        }
+    }
+
+    /// Shrink a mapping from `old` to `new` bytes (in place).
+    pub unsafe fn shrink(p: *mut u8, old: usize, new: usize) -> *mut u8 {
+        unsafe {
+            libc::munmap(p.add(new) as *mut libc::c_void, old - new);
+        }
+        p
+    }
+
+    pub unsafe fn unmap(p: *mut u8, bytes: usize) {
+        unsafe {
+            libc::munmap(p as *mut libc::c_void, bytes);
+        }
+    }
+
+    /// Ask for transparent huge pages for a fresh mapping (Linux only; elsewhere ignored).
+    unsafe fn advise_huge(p: *mut libc::c_void, bytes: usize) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::madvise(p, bytes, libc::MADV_HUGEPAGE);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (p, bytes);
+    }
+}
+
+/// The memory behind [`HugeBuf`]: the global allocator (no mmap, e.g. WASI).
+#[cfg(not(unix))]
+mod mem {
+    use std::alloc::Layout;
+
+    /// Sizes are multiples of this (a cache line).
+    pub const GRAIN: usize = 64;
+    /// Alignment of the buffers.
+    pub const ALIGN: usize = 64;
+
+    fn layout(bytes: usize) -> Layout {
+        Layout::from_size_align(bytes, ALIGN).expect("buffer layout")
+    }
+
+    /// `bytes` zeroed bytes.
+    pub unsafe fn map(bytes: usize) -> *mut u8 {
+        let l = layout(bytes);
+        let p = unsafe { std::alloc::alloc_zeroed(l) };
+        if p.is_null() {
+            std::alloc::handle_alloc_error(l);
+        }
+        p
+    }
+
+    /// Grow a buffer from `old` to `new` bytes (the new ones zeroed); it may move.
+    pub unsafe fn grow(p: *mut u8, old: usize, new: usize, _used: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::realloc(p, layout(old), new) };
+        if q.is_null() {
+            std::alloc::handle_alloc_error(layout(new));
+        }
+        unsafe { std::ptr::write_bytes(q.add(old), 0, new - old) };
+        q
+    }
+
+    /// Shrink a buffer from `old` to `new` bytes; it may move.
+    pub unsafe fn shrink(p: *mut u8, old: usize, new: usize) -> *mut u8 {
+        let q = unsafe { std::alloc::realloc(p, layout(old), new) };
+        if q.is_null() {
+            std::alloc::handle_alloc_error(layout(new));
+        }
+        q
+    }
+
+    pub unsafe fn unmap(p: *mut u8, bytes: usize) {
+        unsafe { std::alloc::dealloc(p, layout(bytes)) }
     }
 }
 
@@ -285,50 +383,46 @@ where
         let next = AtomicUsize::new(0);
         let chunk = 1 << 12;
         let new = AtomicUsize::new(0);
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let mut local = 0usize;
-                    loop {
-                        let start = next.fetch_add(chunk, Ordering::Relaxed);
-                        if start >= n {
-                            break;
-                        }
-                        for i in start..(start + chunk).min(n) {
-                            let di = depth[i].load(Ordering::Relaxed);
-                            if forward {
-                                if di == d {
-                                    neighbours(i as u64, &mut |j| {
-                                        if depth[j as usize]
-                                            .compare_exchange(
-                                                UNSEEN,
-                                                d + 1,
-                                                Ordering::Relaxed,
-                                                Ordering::Relaxed,
-                                            )
-                                            .is_ok()
-                                        {
-                                            local += 1;
-                                        }
-                                    });
-                                }
-                            } else if di == UNSEEN {
-                                let mut found = false;
-                                neighbours(i as u64, &mut |j| {
-                                    if !found && depth[j as usize].load(Ordering::Relaxed) == d {
-                                        found = true;
-                                    }
-                                });
-                                if found {
-                                    depth[i].store(d + 1, Ordering::Relaxed);
+        crate::par::workers(threads, || {
+            let mut local = 0usize;
+            loop {
+                let start = next.fetch_add(chunk, Ordering::Relaxed);
+                if start >= n {
+                    break;
+                }
+                for i in start..(start + chunk).min(n) {
+                    let di = depth[i].load(Ordering::Relaxed);
+                    if forward {
+                        if di == d {
+                            neighbours(i as u64, &mut |j| {
+                                if depth[j as usize]
+                                    .compare_exchange(
+                                        UNSEEN,
+                                        d + 1,
+                                        Ordering::Relaxed,
+                                        Ordering::Relaxed,
+                                    )
+                                    .is_ok()
+                                {
                                     local += 1;
                                 }
+                            });
+                        }
+                    } else if di == UNSEEN {
+                        let mut found = false;
+                        neighbours(i as u64, &mut |j| {
+                            if !found && depth[j as usize].load(Ordering::Relaxed) == d {
+                                found = true;
                             }
+                        });
+                        if found {
+                            depth[i].store(d + 1, Ordering::Relaxed);
+                            local += 1;
                         }
                     }
-                    new.fetch_add(local, Ordering::Relaxed);
-                });
+                }
             }
+            new.fetch_add(local, Ordering::Relaxed);
         });
         frontier = new.load(Ordering::Relaxed);
         count += frontier;
@@ -372,11 +466,46 @@ fn checksum_tail(mut h: u64, rest: &[u8]) -> u64 {
     h
 }
 
+/// Chunk size of [`read_checksummed`] (a multiple of 8).
+const READ_CHUNK: usize = 4 << 20;
+
 /// Read `out.len()` bytes of `f` at offset `off` into `out` and return the [`checksum`] state
-/// `h` carried over them (a tail of fewer than 8 bytes ends it). The reads are spread over a
-/// few threads in chunks; the checksum (one sequential chain) follows them chunk by chunk on
-/// this thread, so a load takes about as long as the checksum alone.
-fn read_checksummed(
+/// `h` carried over them (a tail of fewer than 8 bytes ends it). On Unix with threads, the
+/// reads are spread over a few threads in chunks; the checksum (one sequential chain) follows
+/// them chunk by chunk on this thread, so a load takes about as long as the checksum alone.
+/// Elsewhere one chunk is read after the other.
+fn read_checksummed(f: &std::fs::File, off: u64, out: &mut [u8], h: u64) -> std::io::Result<u64> {
+    #[cfg(unix)]
+    if crate::par::spawns() {
+        return read_checksummed_par(f, off, out, h);
+    }
+    read_checksummed_seq(f, off, out, h)
+}
+
+/// [`read_checksummed`] on this thread.
+fn read_checksummed_seq(
+    mut f: &std::fs::File,
+    off: u64,
+    out: &mut [u8],
+    mut h: u64,
+) -> std::io::Result<u64> {
+    use std::io::{Seek, SeekFrom};
+    f.seek(SeekFrom::Start(off))?;
+    let n = out.len();
+    for (i, buf) in out.chunks_mut(READ_CHUNK).enumerate() {
+        f.read_exact(buf)?;
+        let words = buf.len() / 8 * 8;
+        h = checksum_words(h, &buf[..words]);
+        if i * READ_CHUNK + buf.len() == n {
+            h = checksum_tail(h, &buf[words..]);
+        }
+    }
+    Ok(h)
+}
+
+/// [`read_checksummed`] with reader threads.
+#[cfg(unix)]
+fn read_checksummed_par(
     f: &std::fs::File,
     off: u64,
     out: &mut [u8],
@@ -384,7 +513,7 @@ fn read_checksummed(
 ) -> std::io::Result<u64> {
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::AtomicBool;
-    const CHUNK: usize = 4 << 20;
+    const CHUNK: usize = READ_CHUNK;
     const READERS: usize = 3;
     let n = out.len();
     let chunks = n.div_ceil(CHUNK);
@@ -582,7 +711,11 @@ fn open_checked(path: &Path, name: &str) -> Result<(std::fs::File, u64, usize, u
     if &hdr[..8] != MAGIC {
         return Err("bad magic".into());
     }
-    let nl = u64::from_le_bytes(hdr[8..16].try_into().unwrap()) as usize;
+    let nl = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+    if nl > 4096 {
+        return Err("bad name length".into());
+    }
+    let nl = nl as usize;
     let mut nm = vec![0u8; nl];
     f.read_exact(&mut nm).map_err(|e| e.to_string())?;
     if nm != name.as_bytes() {
@@ -593,7 +726,8 @@ fn open_checked(path: &Path, name: &str) -> Result<(std::fs::File, u64, usize, u
     }
     let mut lc = [0u8; 16];
     f.read_exact(&mut lc).map_err(|e| e.to_string())?;
-    let len = u64::from_le_bytes(lc[..8].try_into().unwrap()) as usize;
+    let len = usize::try_from(u64::from_le_bytes(lc[..8].try_into().unwrap()))
+        .map_err(|_| "table larger than this target's address space".to_string())?;
     let sum = u64::from_le_bytes(lc[8..].try_into().unwrap());
     let off = (8 + 8 + nl + 16) as u64;
     Ok((f, off, len, sum))
@@ -664,7 +798,20 @@ mod tests {
 
     #[test]
     fn chunked_load_matches_checksum_and_rejects_corruption() {
-        let dir = std::env::temp_dir().join(format!("eggg-table-test-{}", std::process::id()));
+        chunked_load_checks(false);
+    }
+
+    /// The same with one reader on this thread (as without threads).
+    #[test]
+    fn sequential_load_matches_checksum_and_rejects_corruption() {
+        crate::par::force_inline(true);
+        chunked_load_checks(true);
+        crate::par::force_inline(false);
+    }
+
+    fn chunked_load_checks(inline: bool) {
+        let dir =
+            std::env::temp_dir().join(format!("eggg-table-test-{}-{inline}", std::process::id()));
         // Sizes around the chunk size, including a tail of fewer than 8 bytes.
         for n in [
             0usize,
