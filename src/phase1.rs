@@ -34,6 +34,7 @@ pub fn pext(x: u32, m: u32) -> u32 {
         std::arch::x86_64::_pext_u32(x, m)
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    #[allow(unknown_lints, clippy::manual_isolate_lowest_one)]
     {
         let mut r = 0;
         let mut k = 0;
@@ -83,6 +84,7 @@ pub fn pdep(x: u32, m: u32) -> u32 {
         std::arch::x86_64::_pdep_u32(x, m)
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    #[allow(unknown_lints, clippy::manual_isolate_lowest_one)]
     {
         let mut r = 0;
         let mut k = 0;

@@ -31,7 +31,7 @@ impl<T: Copy> HugeBuf<T> {
                 0,
             );
             assert!(p != libc::MAP_FAILED, "mmap of {bytes} bytes failed");
-            libc::madvise(p, bytes, libc::MADV_HUGEPAGE);
+            advise_huge(p, bytes);
             HugeBuf {
                 ptr: p as *mut T,
                 len,
@@ -55,13 +55,14 @@ impl<T: Copy> HugeBuf<T> {
     }
 
     /// Grow the buffer to `len` elements (the new ones zeroed). The mapping grows by half at
-    /// least, and moves if it must without copying (Linux mremap); its untouched part takes
-    /// no memory.
+    /// least, and moves if it must without copying (Linux mremap; elsewhere a new mapping
+    /// and a copy); its untouched part takes no memory.
     pub fn grow(&mut self, len: usize) {
         assert!(len >= self.len);
         let need = (len * std::mem::size_of::<T>()).next_multiple_of(1 << 21);
         if need > self.bytes {
             let bytes = need.max((self.bytes + self.bytes / 2).next_multiple_of(1 << 21));
+            #[cfg(target_os = "linux")]
             unsafe {
                 let p = libc::mremap(
                     self.ptr as *mut libc::c_void,
@@ -70,9 +71,20 @@ impl<T: Copy> HugeBuf<T> {
                     libc::MREMAP_MAYMOVE,
                 );
                 assert!(p != libc::MAP_FAILED, "mremap to {bytes} bytes failed");
-                libc::madvise(p, bytes, libc::MADV_HUGEPAGE);
+                advise_huge(p, bytes);
                 self.ptr = p as *mut T;
                 self.bytes = bytes;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut new = HugeBuf::<u8>::zeroed(bytes);
+                new.as_bytes_mut()[..self.byte_len()].copy_from_slice(self.as_bytes());
+                unsafe {
+                    libc::munmap(self.ptr as *mut libc::c_void, self.bytes);
+                }
+                self.ptr = new.ptr as *mut T;
+                self.bytes = new.bytes;
+                std::mem::forget(new);
             }
         }
         self.len = len;
@@ -99,8 +111,9 @@ impl<T: Copy> HugeBuf<T> {
     /// Ask the kernel to back the buffer with huge pages now (MADV_COLLAPSE, Linux 6.1+);
     /// tables are read at random, and 4 KiB pages make every lookup a TLB miss.
     pub fn collapse(&self) {
-        const MADV_COLLAPSE: i32 = 25;
+        #[cfg(target_os = "linux")]
         unsafe {
+            const MADV_COLLAPSE: i32 = 25;
             libc::madvise(self.ptr as *mut libc::c_void, self.bytes, MADV_COLLAPSE);
         }
     }
@@ -124,6 +137,16 @@ impl<T: Copy> HugeBuf<T> {
     pub fn byte_len(&self) -> usize {
         self.len * std::mem::size_of::<T>()
     }
+}
+
+/// Ask for transparent huge pages for a fresh mapping (Linux only; a hint elsewhere ignored).
+unsafe fn advise_huge(p: *mut libc::c_void, bytes: usize) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::madvise(p, bytes, libc::MADV_HUGEPAGE);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (p, bytes);
 }
 
 impl<T: Copy> Drop for HugeBuf<T> {
