@@ -34,21 +34,28 @@ pub fn pext(x: u32, m: u32) -> u32 {
         std::arch::x86_64::_pext_u32(x, m)
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-    #[allow(unknown_lints, clippy::manual_isolate_lowest_one)]
     {
-        let mut r = 0;
-        let mut k = 0;
-        let mut m = m;
-        while m != 0 {
-            let b = m & m.wrapping_neg();
-            if x & b != 0 {
-                r |= 1 << k;
-            }
-            k += 1;
-            m &= m - 1;
-        }
-        r
+        pext_portable(x, m)
     }
+}
+
+/// [`pext`] without BMI2 (the reference of its test on x86-64).
+#[inline(always)]
+#[allow(unknown_lints, clippy::manual_isolate_lowest_one)]
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "bmi2"), allow(dead_code))]
+fn pext_portable(x: u32, m: u32) -> u32 {
+    let mut r = 0;
+    let mut k = 0;
+    let mut m = m;
+    while m != 0 {
+        let b = m & m.wrapping_neg();
+        if x & b != 0 {
+            r |= 1 << k;
+        }
+        k += 1;
+        m &= m - 1;
+    }
+    r
 }
 
 /// The bit counts of the four bytes of `x` (one byte each).
@@ -59,10 +66,31 @@ pub(crate) fn byte_counts(x: u32) -> u32 {
         use std::arch::aarch64::*;
         vget_lane_u32::<0>(vreinterpret_u32_u8(vcnt_u8(vcreate_u8(x as u64))))
     }
-    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        (0..4).fold(0, |a, k| a | (x >> (8 * k) & 255).count_ones() << (8 * k))
+        use std::arch::wasm32::*;
+        u32x4_extract_lane::<0>(u8x16_popcnt(u32x4_splat(x)))
     }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        byte_counts_scalar(x)
+    }
+}
+
+/// [`byte_counts`] without vector instructions (the reference of its test).
+#[inline(always)]
+#[cfg_attr(
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ),
+    allow(dead_code)
+)]
+fn byte_counts_scalar(x: u32) -> u32 {
+    (0..4).fold(0, |a, k| a | (x >> (8 * k) & 255).count_ones() << (8 * k))
 }
 
 /// Without BMI2: per mask byte, per value byte, the value's bits under the mask, packed.
@@ -84,21 +112,28 @@ pub fn pdep(x: u32, m: u32) -> u32 {
         std::arch::x86_64::_pdep_u32(x, m)
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
-    #[allow(unknown_lints, clippy::manual_isolate_lowest_one)]
     {
-        let mut r = 0;
-        let mut k = 0;
-        let mut m = m;
-        while m != 0 {
-            let b = m & m.wrapping_neg();
-            if x >> k & 1 != 0 {
-                r |= b;
-            }
-            k += 1;
-            m &= m - 1;
-        }
-        r
+        pdep_portable(x, m)
     }
+}
+
+/// [`pdep`] without BMI2 (the reference of its test on x86-64).
+#[inline(always)]
+#[allow(unknown_lints, clippy::manual_isolate_lowest_one)]
+#[cfg_attr(all(target_arch = "x86_64", target_feature = "bmi2"), allow(dead_code))]
+fn pdep_portable(x: u32, m: u32) -> u32 {
+    let mut r = 0;
+    let mut k = 0;
+    let mut m = m;
+    while m != 0 {
+        let b = m & m.wrapping_neg();
+        if x >> k & 1 != 0 {
+            r |= b;
+        }
+        k += 1;
+        m &= m - 1;
+    }
+    r
 }
 
 /// Static data for the staging coordinate.
@@ -448,8 +483,9 @@ impl Staging {
         }
     }
 
+    /// (`usize::MAX` on 32-bit targets: see [`crate::table::len_of`].)
     pub fn big_len() -> usize {
-        735_471 * N_SPLIT
+        crate::table::len_of(735_471 * N_SPLIT as u64)
     }
 
     /// Generate the large table (distance to staged centres, any assignment).
@@ -1337,10 +1373,7 @@ impl<'a, F: FnMut(&[u8], u8) -> bool> Search1<'a, F> {
         let reduced = mt.kind == crate::p1mask::MaskKind::Reduced;
         // The reduced table's viability bits are for the staging distance (all pairs).
         let viable = reduced && self.pair == ALL_PAIRS;
-        if self
-            .abort
-            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        if self.abort.is_some_and(crate::par::raised) {
             self.stop = true;
         }
         if self.stop {
@@ -1787,10 +1820,7 @@ impl<'a, F: FnMut(&[u8], u8) -> bool> Search1<'a, F> {
         let (dec, eq) = (dec & allowed, eq & allowed);
         self.nodes += allowed.count_ones() as u64;
         self.reads += 1;
-        if self
-            .abort
-            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        if self.abort.is_some_and(crate::par::raised) {
             self.stop = true;
             return;
         }
@@ -2083,10 +2113,7 @@ impl<'a, F: FnMut(&[u8], u8) -> bool> Search1<'a, F> {
         let idx = &idx[..nk];
         self.nodes += nk as u64;
         self.reads += nk as u64;
-        if self
-            .abort
-            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-        {
+        if self.abort.is_some_and(crate::par::raised) {
             self.stop = true;
             return;
         }
@@ -2163,6 +2190,37 @@ mod tests {
                 assert_eq!(st.index(apply_mask(&t, ud), apply_mask(&t, rl)), i);
                 assert_eq!(st.index(apply_mask(&t, ud), apply_mask(&t, fb)), i);
             }
+        }
+    }
+
+    /// BMI2 pext/pdep (x86-64) agree with the portable loops (elsewhere they are the loops).
+    #[test]
+    fn pext_pdep_match_portable() {
+        let mut x = 0x9e37_79b9u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for _ in 0..100_000 {
+            let (v, m) = (next(), next());
+            assert_eq!(pext(v, m), pext_portable(v, m), "pext {v:#x} {m:#x}");
+            assert_eq!(pdep(v, m), pdep_portable(v, m), "pdep {v:#x} {m:#x}");
+        }
+    }
+
+    #[test]
+    fn byte_counts_match_scalar() {
+        let mut x = 0x2545_f491u32;
+        for _ in 0..100_000 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            assert_eq!(byte_counts(x), byte_counts_scalar(x), "{x:#x}");
+        }
+        for x in [0, u32::MAX, 0x8000_0001, 0x00ff_ff00] {
+            assert_eq!(byte_counts(x), byte_counts_scalar(x), "{x:#x}");
         }
     }
 

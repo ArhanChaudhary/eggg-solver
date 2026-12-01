@@ -89,7 +89,7 @@ struct LimitArgs {
 }
 
 /// Table sets by memory use (the joint phase-2 table pays off before a larger phase-3 table).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
 enum Tier {
     /// The largest tier that uses at most a third of the physical memory (xl and xxl only
     /// once their phase-3 table exists: generating it takes ~20 minutes).
@@ -142,10 +142,7 @@ impl Tier {
             let base = eggg_solver::h48::DEFAULT_BASE[k];
             dir.join(format!("p3-h48-h{k}b{base}.tab")).exists()
         };
-        // SAFETY: sysconf has no preconditions.
-        let ram = unsafe {
-            libc::sysconf(libc::_SC_PHYS_PAGES) as f64 * libc::sysconf(libc::_SC_PAGESIZE) as f64
-        };
+        let ram = physical_memory();
         [
             Tier::Xxl,
             Tier::Xl,
@@ -155,8 +152,36 @@ impl Tier {
             Tier::Small,
         ]
         .into_iter()
-        .find(|&t| t.tables().4 <= ram / 3.0 && (t.tables().0 <= 7 || present(t)))
+        .find(|&t| {
+            t.tables().4 <= ram / 3.0
+                && (t.tables().0 <= 7 || present(t))
+                && (!ADDR32 || t <= Tier::Medium)
+        })
         .unwrap_or(Tier::Tiny)
+    }
+
+    fn name(self) -> String {
+        format!("{self:?}").to_lowercase()
+    }
+}
+
+/// A 32-bit target (wasm32): at most 4 GB of memory, and table indices must fit in 32 bits.
+const ADDR32: bool = cfg!(target_pointer_width = "32");
+
+/// The physical memory in bytes: sysconf on Unix; on 32-bit targets (wasm32) the 4 GB a
+/// 32-bit address space holds; else 8 GB.
+fn physical_memory() -> f64 {
+    #[cfg(unix)]
+    // SAFETY: sysconf has no preconditions.
+    let ram = unsafe {
+        libc::sysconf(libc::_SC_PHYS_PAGES) as f64 * libc::sysconf(libc::_SC_PAGESIZE) as f64
+    };
+    #[cfg(not(unix))]
+    let ram = if ADDR32 { 4.0 } else { 8.0 } * (1u64 << 30) as f64;
+    if ADDR32 {
+        ram.min(4.0 * (1u64 << 30) as f64)
+    } else {
+        ram
     }
 }
 
@@ -233,7 +258,38 @@ impl TableArgs {
         )
     }
 
-    fn load(&self, threads: usize, verbose: bool) -> Tables {
+    /// On 32-bit targets: an error if the tables asked for cannot be held (the tiers above
+    /// medium, h48 above h5 (indices beyond 32 bits), the exact joint table, the large or
+    /// pattern phase-1 tables and the move masks).
+    fn check_addr32(&self) -> Result<(), String> {
+        if !ADDR32 {
+            return Ok(());
+        }
+        let tier = self.tier.resolve(&self.dir());
+        let (k, joint, masks, big, _) = self.config();
+        let what = if tier > Tier::Medium {
+            format!("the {} tier ({:.2} GB)", tier.name(), tier.tables().4 / 1e9)
+        } else if k > 5 {
+            format!("h48 h{k} (more entries than a 32-bit index holds)")
+        } else if joint == JointTable::Exact {
+            "the exact joint phase-2 table".to_string()
+        } else if big {
+            "the large phase-1 staging table".to_string()
+        } else if masks || self.p1_mask.is_some_and(|m| m != PatArg::None) {
+            "the phase-1 move masks".to_string()
+        } else if self.p1_pat.is_some_and(|m| m != PatArg::None) {
+            "the phase-1 pattern table".to_string()
+        } else {
+            return Ok(());
+        };
+        Err(format!(
+            "{what} does not fit a 32-bit target (at most 4 GB of memory): use --tier tiny, \
+             small or medium (h48 up to h5, the mod-3 joint phase-2 table)"
+        ))
+    }
+
+    fn load(&self, threads: usize, verbose: bool) -> Result<Tables, String> {
+        self.check_addr32()?;
         let (k, joint, masks, big, wing_k) = self.config();
         if verbose {
             eprintln!(
@@ -290,7 +346,7 @@ impl TableArgs {
         }
         // (The reduced masks need only the symmetry-reduced staging table, 25 MB; the large
         // ones the large one.)
-        load_tables_with(
+        Ok(load_tables_with(
             &self.dir(),
             k,
             joint,
@@ -298,7 +354,7 @@ impl TableArgs {
             P1Extra { pat, mask, wing_k },
             threads,
             verbose,
-        )
+        ))
     }
 
     fn dir(&self) -> PathBuf {
@@ -487,6 +543,9 @@ fn format_solution(s: &Solution, style: Style) -> String {
 
 fn setup_threads(j: Option<usize>) -> usize {
     if let Some(j) = j {
+        if j > 1 && !eggg_solver::par::CAN_SPAWN {
+            eprintln!("note: this build cannot start threads (wasm32-wasip1): using one thread");
+        }
         eggg_solver::par::set_threads(j);
     }
     eggg_solver::par::threads()
@@ -515,15 +574,16 @@ fn options(limits: &LimitArgs, search: &SearchArgs, threads: usize) -> Options {
 }
 
 /// Memory for the solver's candidate and reduction pools, once the tables are loaded: half of
-/// the memory available beyond 8 GB of headroom, at least 1 GB. Available: Linux's
+/// the memory available beyond 8 GB of headroom, at least 1 GB (0.5 GB on 32-bit targets). Available: Linux's
 /// MemAvailable, else a quarter of the physical memory; `EGGG_PHYS_GB=N` sizes it as on a
 /// machine with N GB (N GB less this process and 4 GB of other use).
 fn pool_budget() -> usize {
     const GB: f64 = (1u64 << 30) as f64;
-    // SAFETY: sysconf has no preconditions.
-    let ram = unsafe {
-        libc::sysconf(libc::_SC_PHYS_PAGES) as f64 * libc::sysconf(libc::_SC_PAGESIZE) as f64
-    };
+    if ADDR32 {
+        // The tables of the tiers that fit (up to medium) leave 1.5 GB or more.
+        return (GB / 2.0) as usize;
+    }
+    let ram = physical_memory();
     let kb = |key: &str, text: &str| {
         text.lines()
             .find(|l| l.starts_with(key))
@@ -574,7 +634,7 @@ fn solve_one(
 fn cmd_solve(a: SolveArgs) -> Result<(), String> {
     let threads = setup_threads(a.search.threads);
     let positions = read_positions(&a.input)?;
-    let tables = a.tables.load(threads, !a.output.quiet);
+    let tables = a.tables.load(threads, !a.output.quiet)?;
     let opts = options(&a.limits, &a.search, threads);
     let style = a.output.notation;
     for p in positions {
@@ -631,14 +691,14 @@ fn positions_label_useful(l: &str) -> bool {
 fn cmd_gen(a: GenArgs) -> Result<(), String> {
     let threads = setup_threads(a.threads);
     let t = Instant::now();
-    let _ = a.tables.load(threads, true);
+    let _ = a.tables.load(threads, true)?;
     eprintln!("all tables present ({:.1} s)", t.elapsed().as_secs_f64());
     Ok(())
 }
 
 fn cmd_bench(mut a: BenchArgs) -> Result<(), String> {
     let threads = setup_threads(a.search.threads);
-    let tables = a.tables.load(threads, true);
+    let tables = a.tables.load(threads, true)?;
     let time = *a.limits.time.get_or_insert(BENCH_TIME);
     let mut opts = options(&a.limits, &a.search, threads);
     opts.hard_limit
@@ -774,7 +834,7 @@ fn cmd_bench3(a: Bench3Args) -> Result<(), String> {
     use eggg_solver::phase3::Search3;
     use rand::Rng;
     let threads = setup_threads(a.threads);
-    let tables = a.tables.load(threads, true);
+    let tables = a.tables.load(threads, true)?;
     let mut rng = rand_xoshiro::Xoshiro256PlusPlus::seed_from_u64(a.seed);
     let cubes: Vec<Cube3> = (0..a.count)
         .map(|_| {
@@ -788,28 +848,21 @@ fn cmd_bench3(a: Bench3Args) -> Result<(), String> {
     let results = std::sync::Mutex::new(vec![]);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let t0 = Instant::now();
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= cubes.len() {
-                        break;
-                    }
-                    let t = Instant::now();
-                    let mut srch = Search3::new(&tables.p3);
-                    let h = srch.lower_bound(&cubes[i]);
-                    let sol = srch.solve(&cubes[i], 20).expect("no solution");
-                    assert_eq!(cubes[i].apply_moves(&sol), Cube3::SOLVED);
-                    results.lock().unwrap().push((
-                        i,
-                        h,
-                        sol.len(),
-                        srch.nodes,
-                        t.elapsed().as_secs_f64(),
-                    ));
-                }
-            });
+    eggg_solver::par::workers(threads, || {
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if i >= cubes.len() {
+                break;
+            }
+            let t = Instant::now();
+            let mut srch = Search3::new(&tables.p3);
+            let h = srch.lower_bound(&cubes[i]);
+            let sol = srch.solve(&cubes[i], 20).expect("no solution");
+            assert_eq!(cubes[i].apply_moves(&sol), Cube3::SOLVED);
+            results
+                .lock()
+                .unwrap()
+                .push((i, h, sol.len(), srch.nodes, t.elapsed().as_secs_f64()));
         }
     });
     let mut r = results.into_inner().unwrap();
@@ -985,16 +1038,23 @@ struct Job<'scope> {
     stop: Arc<AtomicBool>,
     /// The best solution so far: (length, found at).
     best: Arc<std::sync::Mutex<Option<(usize, Duration)>>>,
-    handle: std::thread::ScopedJoinHandle<'scope, ()>,
+    /// The solve's thread (None: it ran in the foreground, without threads).
+    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
 }
 
 impl Job<'_> {
+    fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(|h| h.is_finished())
+    }
+
     /// Stop the solve (if it still runs) and wait until it has printed its result.
     fn finish(self) {
-        if !self.handle.is_finished() {
+        if !self.is_finished() {
             self.stop.store(true, Ordering::Relaxed);
         }
-        self.handle.join().ok();
+        if let Some(h) = self.handle {
+            h.join().ok();
+        }
     }
 }
 
@@ -1009,7 +1069,7 @@ struct Repl<'a> {
 }
 
 impl<'a> Repl<'a> {
-    /// Start solving `f` in the background.
+    /// Start solving `f` in the background (without threads: solve it now).
     fn start<'scope>(
         &self,
         scope: &'scope std::thread::Scope<'scope, '_>,
@@ -1045,7 +1105,7 @@ impl<'a> Repl<'a> {
         );
         let (stop2, best2) = (stop.clone(), best.clone());
         let start = Instant::now();
-        let handle = scope.spawn(move || {
+        let work = move || {
             let ties = opts.ties;
             let (sol, stats) = solve_one(tables, &opts, &f, |s| {
                 *best2.lock().unwrap() = Some((s.len(), s.elapsed));
@@ -1104,7 +1164,13 @@ impl<'a> Repl<'a> {
             unsafe {
                 libc::malloc_trim(0);
             }
-        });
+        };
+        let handle = if eggg_solver::par::CAN_SPAWN {
+            Some(scope.spawn(work))
+        } else {
+            work();
+            None
+        };
         Job {
             label,
             start,
@@ -1119,7 +1185,7 @@ fn cmd_interactive(a: InteractiveArgs) -> Result<(), String> {
     use std::io::IsTerminal;
     let threads = setup_threads(a.search.threads);
     let t0 = Instant::now();
-    let tables = a.tables.load(threads, !a.output.quiet);
+    let tables = a.tables.load(threads, !a.output.quiet)?;
     let console = Console {
         tty: std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
         state: std::sync::Mutex::new((false, false)),
@@ -1132,6 +1198,12 @@ fn cmd_interactive(a: InteractiveArgs) -> Result<(), String> {
         quiet: a.output.quiet,
         verbose: a.output.verbose,
     };
+    if !eggg_solver::par::CAN_SPAWN && !a.output.quiet {
+        eprintln!(
+            "note: without threads (wasm32-wasip1) each solve runs to its end before the next \
+             command is read: give it -t or -l"
+        );
+    }
     if !a.output.quiet {
         eprintln!(
             "ready ({:.1} s); commands: solve SCRAMBLE [-t S] [-l N], random [SEED], stop, status, wait, help, quit",
@@ -1210,14 +1282,14 @@ fn cmd_interactive(a: InteractiveArgs) -> Result<(), String> {
                 }
                 ReplCmd::Stop => {
                     match job.take() {
-                        Some(j) if !j.handle.is_finished() => j.finish(),
+                        Some(j) if !j.is_finished() => j.finish(),
                         _ => console.out("no solve running"),
                     }
                     None
                 }
                 ReplCmd::Status => {
                     match &job {
-                        Some(j) if !j.handle.is_finished() => {
+                        Some(j) if !j.is_finished() => {
                             let best = match *j.best.lock().unwrap() {
                                 Some((n, at)) => {
                                     format!("best {n} moves (found at {:.3} s)", at.as_secs_f64())
@@ -1237,7 +1309,7 @@ fn cmd_interactive(a: InteractiveArgs) -> Result<(), String> {
                 ReplCmd::Wait { seconds } => {
                     if let Some(j) = &job {
                         let until = seconds.map(|s| Instant::now() + Duration::from_secs_f64(s));
-                        while !j.handle.is_finished() && until.is_none_or(|u| Instant::now() < u) {
+                        while !j.is_finished() && until.is_none_or(|u| Instant::now() < u) {
                             std::thread::sleep(Duration::from_millis(5));
                         }
                     }
@@ -1264,6 +1336,8 @@ fn cmd_interactive(a: InteractiveArgs) -> Result<(), String> {
 
 fn main() {
     // Exit quietly when the output pipe closes.
+    #[cfg(unix)]
+    // SAFETY: restoring the default action of SIGPIPE has no preconditions.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }

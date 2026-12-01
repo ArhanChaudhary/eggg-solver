@@ -472,7 +472,7 @@ impl<'a> Search3<'a> {
             return false;
         }
         if self.nodes & 4095 == 0
-            && (self.abort.is_some_and(|a| a.load(Ordering::Relaxed))
+            && (self.abort.is_some_and(crate::par::raised)
                 || self.abort_level.is_some_and(|a| a.load(Ordering::Relaxed)))
         {
             self.aborted = true;

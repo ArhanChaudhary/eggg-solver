@@ -1,6 +1,8 @@
 //! End-to-end tests of `eggg-solver interactive`: commands written to its stdin one at a time,
 //! results read from its stdout. The tables are those of tests/solve.rs ($EGGG_TABLES, default
-//! ./tables), in the small tier (H48 h3; $EGGG_TEST_H48 to change it).
+//! ./tables), in the small tier (H48 h3; $EGGG_TEST_H48 to change it). Not on WASI (no child
+//! processes).
+#![cfg(not(target_os = "wasi"))]
 
 use eggg_solver::cube::{Cube, Facelets};
 use eggg_solver::notation::parse_moves;

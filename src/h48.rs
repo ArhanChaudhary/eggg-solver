@@ -540,27 +540,23 @@ impl H48 {
             let cur = &levels[d as usize];
             let next = std::sync::Mutex::new(Vec::new());
             let idx = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut local = vec![];
-                        let mut ks = vec![];
-                        loop {
-                            let i = idx.fetch_add(1024, Ordering::Relaxed);
-                            if i >= cur.len() {
-                                break;
-                            }
-                            for &key in &cur[i..(i + 1024).min(cur.len())] {
-                                let x = co.key_cube(key);
-                                for m in 0..N_MOVES3 {
-                                    co.h11_keys(&x.apply(m), &mut ks);
-                                    local.push(ks[0]);
-                                }
-                            }
+            crate::par::workers(threads, || {
+                let mut local = vec![];
+                let mut ks = vec![];
+                loop {
+                    let i = idx.fetch_add(1024, Ordering::Relaxed);
+                    if i >= cur.len() {
+                        break;
+                    }
+                    for &key in &cur[i..(i + 1024).min(cur.len())] {
+                        let x = co.key_cube(key);
+                        for m in 0..N_MOVES3 {
+                            co.h11_keys(&x.apply(m), &mut ks);
+                            local.push(ks[0]);
                         }
-                        next.lock().unwrap().extend(local);
-                    });
+                    }
                 }
+                next.lock().unwrap().extend(local);
             });
             let mut nx = next.into_inner().unwrap();
             nx.sort_unstable();
@@ -595,33 +591,29 @@ impl H48 {
         for len in prefix + 1..=base + 2 {
             let idx = AtomicUsize::new(0);
             let leaves = AtomicU64::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads {
-                    s.spawn(|| {
-                        let mut ks = vec![];
-                        let mut n = 0u64;
-                        loop {
-                            let i = idx.fetch_add(64, Ordering::Relaxed);
-                            if i >= roots.len() {
-                                break;
-                            }
-                            for &key in &roots[i..(i + 64).min(roots.len())] {
-                                let x = co.key_cube(key);
-                                dfs_mark(
-                                    co,
-                                    &x,
-                                    len - prefix,
-                                    crate::moves::N_MOVES,
-                                    len,
-                                    &mut ks,
-                                    &mut n,
-                                    &mark,
-                                );
-                            }
-                        }
-                        leaves.fetch_add(n, Ordering::Relaxed);
-                    });
+            crate::par::workers(threads, || {
+                let mut ks = vec![];
+                let mut n = 0u64;
+                loop {
+                    let i = idx.fetch_add(64, Ordering::Relaxed);
+                    if i >= roots.len() {
+                        break;
+                    }
+                    for &key in &roots[i..(i + 64).min(roots.len())] {
+                        let x = co.key_cube(key);
+                        dfs_mark(
+                            co,
+                            &x,
+                            len - prefix,
+                            crate::moves::N_MOVES,
+                            len,
+                            &mut ks,
+                            &mut n,
+                            &mark,
+                        );
+                    }
                 }
+                leaves.fetch_add(n, Ordering::Relaxed);
             });
             if verbose {
                 eprintln!(

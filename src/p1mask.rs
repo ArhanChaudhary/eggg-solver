@@ -565,7 +565,7 @@ impl MaskTable {
         let pt = t.pat.as_ref().unwrap();
         assert!(!pt.big);
         let n = crate::p1pat::N_RED;
-        let mut pair = HugeBuf::<u8>::zeroed(5 * n + 3);
+        let mut pair = HugeBuf::<u8>::zeroed(crate::table::len_of(5 * n as u64 + 3));
         let ptr = pair.as_mut_slice().as_mut_ptr() as usize;
         let mv = moves36();
         crate::par::for_chunks(n, 1 << 12, |r| {
@@ -861,7 +861,7 @@ fn load_pair(dir: &std::path::Path, t: &P1Tables, verbose: bool) -> MaskTable {
     let name = "p1-pair-mask";
     let path = dir.join(format!("{name}.tab"));
     let mut m = MaskTable::empty(MaskKind::Pair);
-    m.pair = HugeBuf::zeroed(5 * crate::p1pat::N_RED + 3);
+    m.pair = HugeBuf::zeroed(crate::table::len_of(5 * crate::p1pat::N_RED as u64 + 3));
     if crate::table::load(&path, name, m.pair.as_bytes_mut()).is_ok() {
         m.conj = MaskTable::conj_tables();
         return m;

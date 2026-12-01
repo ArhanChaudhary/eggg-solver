@@ -202,6 +202,87 @@ per colour pair, pruned by the distance to staged centres with that pair in a pa
 2 can solve (0.53x reads, 1.4x faster on the M2); with `--p1-mask` too, the pair searches use
 masks of that distance (17.5 GB).
 
+## Platforms
+
+| target | threads | vector code | tested |
+|---|---|---|---|
+| `x86_64-unknown-linux-gnu` | yes | AVX2 + BMI2 (built for x86-64-v3, the default here), else scalar | yes (development machine) |
+| `aarch64-unknown-linux-gnu` | yes | NEON | yes (M2 laptop under Linux; unit tests and solves under qemu-user) |
+| `aarch64-apple-darwin` | yes | NEON | compiles (clippy); not run |
+| `wasm32-wasip1` | no: one thread | scalar, or simd128 with `+simd128` | compiles; not run yet (no WASI runtime here) |
+| `wasm32-wasip1-threads` | yes (wasi-threads) | scalar, or simd128 with `+simd128` | compiles; not run yet |
+
+`scripts/check-targets.sh` lints (clippy, `-D warnings`, library, binary, tests and examples) all
+of them with each vector backend (x86-64 also without AVX2/BMI2, wasm with and without
+simd128); it needs only the rustup targets (`rustup target add aarch64-unknown-linux-gnu
+aarch64-apple-darwin wasm32-wasip1 wasm32-wasip1-threads`).
+
+**Vector code** is chosen at compile time from the target features, with no run-time
+detection: `src/simd.rs` (the 32-byte vectors of phase 2 and phase 3, the centre flags of phase
+1) has AVX2, NEON, wasm simd128 and scalar implementations, `src/phase1.rs` has BMI2
+pext/pdep (elsewhere byte lookups) and NEON/simd128 byte bit counts. The unit tests check each
+backend against the scalar one (`simd::check_backend`, `byte_counts_match_scalar`,
+`pext_pdep_match_portable`, `pext24_matches_pext`, `pext12_matches_pext`) on the target they
+run on. `.cargo/config.toml` builds x86-64 Linux for `target-cpu=x86-64-v3` (AVX2, BMI2,
+FMA: Intel Haswell (2013) and AMD Zen and later); such a binary stops with an illegal
+instruction on older CPUs. For those, or for the scalar code: `RUSTFLAGS="-C
+target-cpu=x86-64" cargo build --release` (`RUSTFLAGS` replaces the config's flags;
+`-C target-cpu=native` for the machine at hand). aarch64 always has NEON. On wasm, simd128
+is opt-in (`-C target-feature=+simd128`; every current browser and wasmtime support it).
+
+Linux uses anonymous mappings with transparent huge pages for the tables (and `MADV_COLLAPSE`,
+`mremap`); macOS the same mappings without huge pages; WASI allocates them from the heap.
+The physical memory (for `--tier auto` and the pool budget) comes from `sysconf` and
+`/proc/meminfo` on Linux, `sysconf` on macOS.
+
+```sh
+# aarch64 Linux, cross-built on x86-64 (gcc-aarch64-linux-gnu), run under qemu-user:
+CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+  cargo build --release --target aarch64-unknown-linux-gnu
+qemu-aarch64 -L /usr/aarch64-linux-gnu target/aarch64-unknown-linux-gnu/release/eggg-solver \
+  solve --tier small --tables tables -j 8 "R U R' U'"
+# macOS (on the Mac): cargo build --release
+# WASI, one thread (add RUSTFLAGS="-C target-feature=+simd128" for the simd128 code):
+cargo build --release --target wasm32-wasip1
+# WASI with threads (wasi-threads):
+cargo build --release --target wasm32-wasip1-threads
+```
+
+The table files are the same on every platform (little-endian raw data), so on WASI generate
+them natively first (multi-threaded, much faster: `eggg-solver gen --tier small`, or
+`--tier medium`) and give the runtime the directory, e.g. with
+[wasmtime](https://wasmtime.dev) (not tested yet):
+
+```sh
+# The current directory (holding ./tables) preopened; one thread:
+wasmtime run --dir . target/wasm32-wasip1/release/eggg-solver.wasm \
+  solve --tier small -t 10 "Rw U2 x Rw2 F' Bw D Lw' 2R B2 u'"
+# Or a tables directory elsewhere, mapped to /tables:
+wasmtime run --dir /data/tables::/tables target/wasm32-wasip1/release/eggg-solver.wasm \
+  solve --tables /tables --tier medium -t 10 "..."
+# With threads (wasm threads + wasi-threads):
+wasmtime run -W threads=y -S threads=y --dir . \
+  target/wasm32-wasip1-threads/release/eggg-solver.wasm solve --tier small -j 4 -t 10 "..."
+```
+
+On wasm32 (a 32-bit address space: at most 4 GB of memory, 32-bit indices):
+
+- Only `tiny`, `small` and `medium` (2.3 GB) can be used; `auto` takes `small` (it assumes 4
+  GB and keeps to a third); `large` and above, `--h48` above 5 (more entries than a 32-bit
+  index holds), the exact joint table, `--p1-big`, `--p1-mask` and `--p1-pat` are refused with
+  an error. The pools of candidates and reductions are capped at 0.5 GB.
+- `build.rs` sets an 8 MiB main stack (as on Linux; wasm-ld's default is 1 MiB) and, with
+  threads, a shared memory of up to 4 GiB (the threads target declares 1 GiB).
+- `wasm32-wasip1` has no threads: `-j` is ignored, the table loads and every parallel loop
+  run on the one thread, and the time limits and stops are checked from the searches (the
+  deadline watchdog has no thread of its own; `par::force_inline` simulates this mode on any
+  target, see the test `solves_and_stops_without_threads`). In `interactive`, a solve then
+  runs to its end before the next command is read (give `-t` or `-l`). `wasm32-wasip1-threads`
+  runs as on Linux, with the `-j` threads asked for (default: the processor count wasi-libc
+  reports; give `-j`).
+- No `madvise`/huge pages: phase-1 and phase-3 table reads are TLB misses; no prefetch
+  instruction exists in wasm (the hints are dropped).
+
 ## How it works
 
 The cube is solved in a fixed frame with 27 moves (U R F D L B Uw Rw Fw and their powers);

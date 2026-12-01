@@ -457,9 +457,7 @@ impl<'a> Search2<'a> {
     /// ~4096 nodes). Sets `aborted`.
     #[inline(always)]
     fn halted(&mut self) -> bool {
-        if self
-            .abort
-            .is_some_and(|a| a.load(std::sync::atomic::Ordering::Relaxed))
+        if self.abort.is_some_and(crate::par::raised)
             || (self.nodes >= self.clock && self.past_deadline())
         {
             self.aborted = true;

@@ -13,6 +13,17 @@ use eggg_solver::phase2::{Search2, standardise};
 use eggg_solver::solver::{JointTable, load_p1, load_p2};
 use rand::SeedableRng;
 
+/// This thread's CPU time (Unix; elsewhere, e.g. WASI, the wall time since the first call).
+#[cfg(not(unix))]
+fn cpu_now() -> f64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs_f64()
+}
+
+/// This thread's CPU time.
+#[cfg(unix)]
 fn cpu_now() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
